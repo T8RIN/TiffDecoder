@@ -3,7 +3,7 @@ plugins {
     id("maven-publish")
 }
 
-val libVersion = "1.0.5"
+val libVersion = "1.0.6"
 
 android {
     compileSdk = 36

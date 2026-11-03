@@ -1,6 +1,8 @@
 //
 // Created by beyka on 18.2.16.
 //
+#include "EncodingInterruption.h"
+
 using namespace std;
 
 #ifdef __cplusplus
@@ -8,6 +10,9 @@ extern "C" {
     #endif
 
     #include "NativeTiffSaver.h"
+
+    unsigned char *convertArgbToBilevel(uint32 *source, jint width, jint height,
+                                       const EncodingInterruption &interruption);
 
     int const colorMask = 0xFF;
 
@@ -17,7 +22,8 @@ extern "C" {
     JNIEXPORT jboolean JNICALL Java_org_beyka_tiffbitmapfactory_TiffSaver_save
     (JNIEnv *env, jclass clazz, jstring filePath, jint fileDescriptor, jobject bitmap, jobject options, jboolean append) {
 
-__android_log_write(ANDROID_LOG_ERROR, "NativeTiffSaver", "Test Error here");
+        const EncodingInterruption interruption(env);
+        if (env->ExceptionCheck() || interruption.throwIfRequested()) return JNI_FALSE;
 
         //Options class
         jclass jSaveOptionsClass = env->FindClass("org/beyka/tiffbitmapfactory/TiffSaver$SaveOptions");
@@ -379,24 +385,28 @@ __android_log_write(ANDROID_LOG_ERROR, "NativeTiffSaver", "Test Error here");
 
         // Write the information to the file
         if (compressionInt == COMPRESSION_CCITTRLE || compressionInt == COMPRESSION_CCITTFAX3 || compressionInt == COMPRESSION_CCITTFAX4) {
-            unsigned char *bilevel = convertArgbToBilevel(img, img_width, img_height);
+            unsigned char *bilevel = convertArgbToBilevel(img, img_width, img_height, interruption);
             int compressedWidth = (img_width/8 + 0.5);
-            for (int i = 0; i < img_height; i++) {
+            for (int i = 0; bilevel && i < img_height && !interruption.requested(); i++) {
                 TIFFWriteEncodedStrip(output_image, i, &bilevel[i * compressedWidth], (compressedWidth));
             }
             free(bilevel);
         } else if (compressionInt == COMPRESSION_JPEG) {
-            for (int row = 0; row < img_height; row++) {
+            for (int row = 0; row < img_height && !interruption.requested(); row++) {
                 TIFFWriteScanline(output_image, &img[row * img_width], row, 0);
             }
         } else {
             TIFFSetField(output_image, TIFFTAG_ROWSPERSTRIP, 1);
-            for (int row = 0; row < img_height; row++) {
+            for (int row = 0; row < img_height && !interruption.requested(); row++) {
                 TIFFWriteEncodedStrip(output_image, row, &img[row * img_width], img_width * sizeof(uint32));
                 //TIFFWriteScanline(output_image, &img[row * img_width], row, 0);
             }
         }
-       ret = TIFFWriteDirectory(output_image);
+        if (interruption.requested()) {
+            TIFFSetMode(output_image, O_RDONLY);
+        } else {
+            ret = TIFFWriteDirectory(output_image);
+        }
         LOGII("ret = ", ret);
 
         // Close the file
@@ -434,11 +444,12 @@ __android_log_write(ANDROID_LOG_ERROR, "NativeTiffSaver", "Test Error here");
         }
 //        env->ReleaseIntArrayElements(img, c_array, 0);
 
-        if (ret == -1) return JNI_FALSE;
+        if (interruption.throwIfRequested() || ret == -1) return JNI_FALSE;
         return JNI_TRUE;
     }
 
-    unsigned char *convertArgbToBilevel(uint32 *source, jint width, jint height) {
+    unsigned char *convertArgbToBilevel(uint32 *source, jint width, jint height,
+                                       const EncodingInterruption &interruption) {
         long long threshold = 0;
         uint32 crPix;
         uint32 grayPix;
@@ -453,6 +464,10 @@ __android_log_write(ANDROID_LOG_ERROR, "NativeTiffSaver", "Test Error here");
         unsigned char charsum = 0;
         int k = 7;
         for (int j = 0; j < height; j++) {
+            if (interruption.requested()) {
+                free(dest);
+                return nullptr;
+            }
             shift = 0;
             charsum = 0;
             k = 7;
