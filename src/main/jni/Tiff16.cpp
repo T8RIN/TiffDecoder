@@ -61,7 +61,7 @@ struct Page {
             !TIFFGetField(in, TIFFTAG_BITSPERSAMPLE, &bits) || bits != 16 ||
             !TIFFGetField(in, TIFFTAG_IMAGEWIDTH, &width) ||
             !TIFFGetField(in, TIFFTAG_IMAGELENGTH, &height) ||
-            !width || !height || uint64_t(width) * height > 100000000 ||
+            !width || !height || width > INT32_MAX || height > INT32_MAX ||
             !TIFFGetField(in, TIFFTAG_PHOTOMETRIC, &photo) ||
             !TIFFGetFieldDefaulted(in, TIFFTAG_SAMPLESPERPIXEL, &samples) ||
             !TIFFGetFieldDefaulted(in, TIFFTAG_PLANARCONFIG, &planar) ||
@@ -187,8 +187,8 @@ bool decode(JNIEnv *env, jstring path, jint index, jobject bitmap, uint32_t samp
     // A compressed single strip must be read sequentially. Separate planes
     // need independent cursors so only one row per plane stays in memory.
     const int planes = page.planar == PLANARCONFIG_SEPARATE ? page.samples : 1;
-    const size_t planeSize = page.width * (page.samples / planes);
-    if (planeSize * planes * 2 > uint64_t(available) ||
+    const uint64_t planeSize = uint64_t(page.width) * (page.samples / planes);
+    if (planeSize > INT32_MAX / 2 || planeSize * planes * 2 > uint64_t(available) ||
         TIFFScanlineSize(in.get()) != planeSize * 2) return false;
     std::unique_ptr<uint16_t[]> data(new(std::nothrow) uint16_t[planeSize * planes]);
     if (!data) return false;

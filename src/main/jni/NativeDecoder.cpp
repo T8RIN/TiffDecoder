@@ -301,7 +301,7 @@ jobject NativeDecoder::getBitmap()
         writeDataToOptions(inDirectoryNumber);
 
         if (!inJustDecodeBounds) {
-            progressTotal = origwidth * origheight;
+            progressTotal = jlong(origwidth) * origheight;
             sendProgress(0, progressTotal);
             java_bitmap = createBitmap(inSampleSize, inDirectoryNumber);
         }
