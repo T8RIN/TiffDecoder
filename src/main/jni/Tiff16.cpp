@@ -34,7 +34,12 @@ struct Pixels {
     }
 
     ~Pixels() {
-        if (data) AndroidBitmap_unlockPixels(env, bitmap);
+        if (!data) return;
+        // AndroidBitmap_unlockPixels calls JNI and cannot run with a pending exception.
+        jthrowable error = env->ExceptionOccurred();
+        if (error) env->ExceptionClear();
+        AndroidBitmap_unlockPixels(env, bitmap);
+        if (error) env->Throw(error);
     }
 };
 
