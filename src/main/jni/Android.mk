@@ -78,7 +78,7 @@ LOCAL_CFLAGS := -DANDROID_NDK
 LOCAL_SRC_FILES := \
 	NativeExceptions.cpp \
 	NativeTiffBitmapFactory.cpp \
-	NativeDecoder.cpp
+	NativeDecoder.cpp Tiff16.cpp
 LOCAL_LDLIBS := -ldl -llog -ljnigraphics
 LOCAL_LDFLAGS +=-ljnigraphics
 LOCAL_SHARED_LIBRARIES := tiff

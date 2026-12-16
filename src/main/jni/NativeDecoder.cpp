@@ -3647,46 +3647,57 @@ void NativeDecoder::writeDataToOptions(int directoryNumber)
                         gOptions_PhotometricFieldId = env->GetStaticFieldID(gOptions_PhotometricClass,
                         "MINISBLACK",
                         "Lorg/beyka/tiffbitmapfactory/Photometric;");
+                        break;
                     case PHOTOMETRIC_RGB:
                          gOptions_PhotometricFieldId = env->GetStaticFieldID(gOptions_PhotometricClass,
                          "RGB",
                          "Lorg/beyka/tiffbitmapfactory/Photometric;");
+                        break;
                     case PHOTOMETRIC_PALETTE:
                          gOptions_PhotometricFieldId = env->GetStaticFieldID(gOptions_PhotometricClass,
                          "PALETTE",
                          "Lorg/beyka/tiffbitmapfactory/Photometric;");
+                        break;
                     case PHOTOMETRIC_MASK:
                          gOptions_PhotometricFieldId = env->GetStaticFieldID(gOptions_PhotometricClass,
                          "MASK",
                          "Lorg/beyka/tiffbitmapfactory/Photometric;");
+                        break;
                     case PHOTOMETRIC_SEPARATED:
                          gOptions_PhotometricFieldId = env->GetStaticFieldID(gOptions_PhotometricClass,
                          "SEPARATED",
                          "Lorg/beyka/tiffbitmapfactory/Photometric;");
+                        break;
                     case PHOTOMETRIC_YCBCR:
                          gOptions_PhotometricFieldId = env->GetStaticFieldID(gOptions_PhotometricClass,
                          "YCBCR",
                          "Lorg/beyka/tiffbitmapfactory/Photometric;");
+                        break;
                     case PHOTOMETRIC_CIELAB:
                          gOptions_PhotometricFieldId = env->GetStaticFieldID(gOptions_PhotometricClass,
                          "CIELAB",
                          "Lorg/beyka/tiffbitmapfactory/Photometric;");
+                        break;
                     case PHOTOMETRIC_ICCLAB:
                          gOptions_PhotometricFieldId = env->GetStaticFieldID(gOptions_PhotometricClass,
                          "ICCLAB",
                          "Lorg/beyka/tiffbitmapfactory/Photometric;");
+                        break;
                     case PHOTOMETRIC_ITULAB:
                          gOptions_PhotometricFieldId = env->GetStaticFieldID(gOptions_PhotometricClass,
                          "ITULAB",
                          "Lorg/beyka/tiffbitmapfactory/Photometric;");
+                        break;
                     case PHOTOMETRIC_LOGL:
                          gOptions_PhotometricFieldId = env->GetStaticFieldID(gOptions_PhotometricClass,
                          "LOGL",
                          "Lorg/beyka/tiffbitmapfactory/Photometric;");
+                        break;
                     case PHOTOMETRIC_LOGLUV:
                          gOptions_PhotometricFieldId = env->GetStaticFieldID(gOptions_PhotometricClass,
                          "LOGLUV",
                          "Lorg/beyka/tiffbitmapfactory/Photometric;");
+                        break;
                     default:
                         gOptions_PhotometricFieldId = env->GetStaticFieldID(gOptions_PhotometricClass,
                         "OTHER",
