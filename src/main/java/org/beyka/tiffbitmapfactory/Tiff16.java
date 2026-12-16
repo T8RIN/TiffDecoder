@@ -13,6 +13,10 @@ public final class Tiff16 {
     public static native boolean decode(String path, int page, Bitmap output, int sampleSize,
                                         boolean applyOrientation, long memoryLimit);
 
+    /** Reads a half-open rectangle in unrotated page coordinates into an RGBA_F16 bitmap. */
+    public static native boolean decodeRegion(String path, int page, Bitmap output, int sampleSize,
+                                              int left, int top, int right, int bottom, long memoryLimit);
+
     public static int compressionValue(CompressionScheme compression) {
         return compression.ordinal;
     }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <vector>
 #include "tiffio.h"
 #include "EncodingInterruption.h"
 
@@ -41,6 +42,10 @@ struct Pixels {
         AndroidBitmap_unlockPixels(env, bitmap);
         if (error) env->Throw(error);
     }
+};
+
+struct Region {
+    uint32_t left, top, right, bottom;
 };
 
 struct Page {
@@ -85,7 +90,7 @@ struct Page {
     }
 
     template<typename Process>
-    bool blocks(JNIEnv *env, TIFF *in, int64_t limit, Process process) const {
+    bool blocks(JNIEnv *env, TIFF *in, int64_t limit, const Region &area, Process process) const {
         EncodingInterruption interrupt(env);
         int planes = planar == PLANARCONFIG_SEPARATE ? samples : 1;
         uint64_t planeSize = uint64_t(blockWidth) * blockHeight * (samples / planes);
@@ -93,10 +98,10 @@ struct Page {
             planeSize > INT32_MAX / 2) return false;
         std::unique_ptr<uint16_t[]> data(new(std::nothrow) uint16_t[planeSize * planes]);
         if (!data) return false;
-        for (uint32_t y = 0; y < height; y += blockHeight) {
+        for (uint32_t y = area.top / blockHeight * blockHeight; y < area.bottom; y += blockHeight) {
             int rows = tiled ? blockHeight : std::min(blockHeight, height - y);
             int bytes = rows * blockWidth * (samples / planes) * 2;
-            for (uint32_t x = 0; x < width; x += blockWidth) {
+            for (uint32_t x = area.left / blockWidth * blockWidth; x < area.right; x += blockWidth) {
                 if (interrupt.throwIfRequested()) return false;
                 for (int plane = 0; plane < planes; ++plane) {
                     auto *dst = data.get() + plane * planeSize;
@@ -126,50 +131,100 @@ bool configure(TIFF *out, uint32_t width, uint32_t height, uint16_t photo,
         !TIFFSetField(out, TIFFTAG_COMPRESSION, compression)) return false;
     return (samples != 2 && samples != 4) || TIFFSetField(out, TIFFTAG_EXTRASAMPLES, 1, &alpha);
 }
+
+bool decode(JNIEnv *env, jstring path, jint index, jobject bitmap, uint32_t sample,
+            bool rotate, jlong limit, const Region *region) {
+    File in = openFile(env, path, "r");
+    Page page;
+    if (!page.read(in.get(), index)) return false;
+    const Region area = region ? *region : Region{0, 0, page.width, page.height};
+    if (area.left >= area.right || area.top >= area.bottom ||
+        area.right > page.width || area.bottom > page.height) return false;
+    Pixels pixels(env, bitmap);
+    int orientation = rotate ? page.orientation : ORIENTATION_TOPLEFT;
+    uint32_t w = (area.right - area.left - 1) / sample + 1;
+    uint32_t h = (area.bottom - area.top - 1) / sample + 1;
+    bool transpose = orientation >= 5 && orientation <= 8;
+    if (!pixels.data || pixels.info.width != (transpose ? h : w) ||
+        pixels.info.height != (transpose ? w : h)) return false;
+    const int64_t outputBytes = int64_t(pixels.info.stride) * pixels.info.height;
+    if (limit <= outputBytes) return false;
+    const int64_t available = limit - outputBytes;
+    const bool scanlines = !page.tiled && page.blockHeight == page.height;
+    auto writeBlock = [&](uint32_t x, uint32_t y, uint16_t *data, int planes, size_t planeSize, int) {
+        const uint32_t bottom = std::min(area.bottom, y + (scanlines ? 1 : page.blockHeight));
+        const uint32_t right = std::min(area.right, x + page.blockWidth);
+        const uint32_t firstY = y <= area.top ? 0 : (y - area.top - 1) / sample + 1;
+        const uint32_t firstX = x <= area.left ? 0 : (x - area.left - 1) / sample + 1;
+        for (uint32_t row = firstY; area.top + row * sample < bottom; ++row) {
+            for (uint32_t col = firstX; area.left + col * sample < right; ++col) {
+                size_t pixel = (area.top + row * sample - y) * page.blockWidth +
+                               (area.left + col * sample - x);
+                auto channel = [&](int c) {
+                    size_t offset = planes == 1 ? pixel * page.samples + c : pixel + planeSize * c;
+                    if (page.format == SAMPLEFORMAT_UINT) return data[offset] / 65535.f;
+                    __fp16 value;
+                    memcpy(&value, data + offset, 2);
+                    return float(value);
+                };
+                uint32_t u = col, v = row;
+                if (orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8) u = w - 1 - u;
+                if (orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7) v = h - 1 - v;
+                auto *result = transpose ? pixels.row(u) + v * 4 : pixels.row(v) + u * 4;
+                float a = page.alpha == EXTRASAMPLE_UNSPECIFIED ? 1.f : channel(page.samples - 1);
+                for (int c = 0; c < 3; ++c) {
+                    float value = channel(page.photo == PHOTOMETRIC_RGB ? c : 0);
+                    if (page.photo == PHOTOMETRIC_MINISWHITE) value = 1.f - value;
+                    result[c] = page.alpha == EXTRASAMPLE_UNASSALPHA ? value * a : value;
+                }
+                result[3] = a;
+            }
+        }
+        return true;
+    };
+    if (!scanlines) return page.blocks(env, in.get(), available, area, writeBlock);
+
+    // A compressed single strip must be read sequentially. Separate planes
+    // need independent cursors so only one row per plane stays in memory.
+    const int planes = page.planar == PLANARCONFIG_SEPARATE ? page.samples : 1;
+    const size_t planeSize = page.width * (page.samples / planes);
+    if (planeSize * planes * 2 > uint64_t(available) ||
+        TIFFScanlineSize(in.get()) != planeSize * 2) return false;
+    std::unique_ptr<uint16_t[]> data(new(std::nothrow) uint16_t[planeSize * planes]);
+    if (!data) return false;
+    std::vector<File> inputs;
+    inputs.push_back(std::move(in));
+    for (int plane = 1; plane < planes; ++plane) {
+        inputs.push_back(openFile(env, path, "r"));
+        auto *file = inputs.back().get();
+        if (!file || (index && !TIFFSetDirectory(file, index)) ||
+            TIFFScanlineSize(file) != planeSize * 2) return false;
+    }
+    EncodingInterruption interrupt(env);
+    for (uint32_t y = 0; y < area.bottom; ++y) {
+        if (interrupt.throwIfRequested()) return false;
+        for (int plane = 0; plane < planes; ++plane) {
+            if (TIFFReadScanline(inputs[plane].get(), data.get() + plane * planeSize, y, plane) < 0)
+                return false;
+        }
+        if (y >= area.top && (y - area.top) % sample == 0)
+            writeBlock(0, y, data.get(), planes, planeSize, 0);
+    }
+    return true;
+}
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_org_beyka_tiffbitmapfactory_Tiff16_decode(JNIEnv *env, jclass, jstring path, jint index,
         jobject bitmap, jint sample, jboolean rotate, jlong limit) {
-    File in = openFile(env, path, "r");
-    Page page;
-    if (!page.read(in.get(), index) || sample <= 0) return false;
-    Pixels pixels(env, bitmap);
-    int orientation = rotate ? page.orientation : ORIENTATION_TOPLEFT;
-    uint32_t w = (page.width - 1) / sample + 1;
-    uint32_t h = (page.height - 1) / sample + 1;
-    bool transpose = orientation >= 5 && orientation <= 8;
-    if (!pixels.data || pixels.info.width != (transpose ? h : w) ||
-        pixels.info.height != (transpose ? w : h)) return false;
-    return page.blocks(env, in.get(), limit - int64_t(pixels.info.stride) * pixels.info.height,
-        [&](uint32_t x, uint32_t y, uint16_t *data, int planes, size_t planeSize, int) {
-            uint32_t rows = std::min(page.blockHeight, page.height - y);
-            uint32_t columns = std::min(page.blockWidth, page.width - x);
-            for (uint32_t j = (sample - y % sample) % sample; j < rows; j += sample) {
-                for (uint32_t i = (sample - x % sample) % sample; i < columns; i += sample) {
-                    size_t pixel = j * page.blockWidth + i;
-                    auto channel = [&](int c) {
-                        size_t offset = planes == 1 ? pixel * page.samples + c : pixel + planeSize * c;
-                        if (page.format == SAMPLEFORMAT_UINT) return data[offset] / 65535.f;
-                        __fp16 value;
-                        memcpy(&value, data + offset, 2);
-                        return float(value);
-                    };
-                    uint32_t u = (x + i) / sample, v = (y + j) / sample;
-                    if (orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8) u = w - 1 - u;
-                    if (orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7) v = h - 1 - v;
-                    auto *result = transpose ? pixels.row(u) + v * 4 : pixels.row(v) + u * 4;
-                    float a = page.alpha == EXTRASAMPLE_UNSPECIFIED ? 1.f : channel(page.samples - 1);
-                    for (int c = 0; c < 3; ++c) {
-                        float value = channel(page.photo == PHOTOMETRIC_RGB ? c : 0);
-                        if (page.photo == PHOTOMETRIC_MINISWHITE) value = 1.f - value;
-                        result[c] = page.alpha == EXTRASAMPLE_UNASSALPHA ? value * a : value;
-                    }
-                    result[3] = a;
-                }
-            }
-            return true;
-        });
+    return sample > 0 && decode(env, path, index, bitmap, sample, rotate, limit, nullptr);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_beyka_tiffbitmapfactory_Tiff16_decodeRegion(JNIEnv *env, jclass, jstring path, jint index,
+        jobject bitmap, jint sample, jint left, jint top, jint right, jint bottom, jlong limit) {
+    const Region area{uint32_t(left), uint32_t(top), uint32_t(right), uint32_t(bottom)};
+    return sample > 0 && decode(env, path, index, bitmap, sample, false, limit, &area);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -226,7 +281,7 @@ Java_org_beyka_tiffbitmapfactory_Tiff16_copyPage(JNIEnv *env, jclass, jstring so
         if (!TIFFSetField(out.get(), TIFFTAG_TILEWIDTH, page.blockWidth) ||
             !TIFFSetField(out.get(), TIFFTAG_TILELENGTH, page.blockHeight)) return false;
     } else if (!TIFFSetField(out.get(), TIFFTAG_ROWSPERSTRIP, page.blockHeight)) return false;
-    bool copied = page.blocks(env, in.get(), limit,
+    bool copied = page.blocks(env, in.get(), limit, {0, 0, page.width, page.height},
         [&](uint32_t x, uint32_t y, uint16_t *data, int planes, size_t planeSize, int bytes) {
             for (int plane = 0; plane < planes; ++plane) {
                 auto *src = data + planeSize * plane;

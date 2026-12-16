@@ -337,33 +337,20 @@ jobject NativeDecoder::createBitmap(int inSampleSize, int directoryNumber)
 
     jint *raster = NULL;
 
-    if (!hasBounds) {
-        switch(getDecodeMethod()) {
-            case DECODE_METHOD_IMAGE:
-                raster = getSampledRasterFromImage(inSampleSize, &newBitmapWidth, &newBitmapHeight);
-                break;
-            case DECODE_METHOD_TILE:
-                raster = getSampledRasterFromTile(inSampleSize, &newBitmapWidth, &newBitmapHeight);
-                break;
-            case DECODE_METHOD_STRIP:
-                raster = getSampledRasterFromStrip(inSampleSize,  &newBitmapWidth, &newBitmapHeight);
-                break;
+    if (hasBounds || origorientation != ORIENTATION_TOPLEFT || TIFFIsTiled(image)) {
+        if (!hasBounds) {
+            boundX = boundY = 0;
+            boundWidth = origwidth;
+            boundHeight = origheight;
         }
-    } else if (origorientation == ORIENTATION_TOPLEFT) {
+        // Read in storage order. Apply orientation only once, when placing pixels.
+        if (origorientation != ORIENTATION_TOPLEFT &&
+            !TIFFSetField(image, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT)) return nullptr;
         raster = readRegion(inSampleSize, &newBitmapWidth, &newBitmapHeight);
+    } else if (getDecodeMethod() == DECODE_METHOD_STRIP) {
+        raster = getSampledRasterFromStrip(inSampleSize, &newBitmapWidth, &newBitmapHeight);
     } else {
-        switch(getDecodeMethod()) {
-            case DECODE_METHOD_IMAGE:
-                raster = getSampledRasterFromImageWithBounds(inSampleSize, &newBitmapWidth, &newBitmapHeight);
-                break;
-            case DECODE_METHOD_TILE:
-                raster = getSampledRasterFromTileWithBounds(inSampleSize, &newBitmapWidth, &newBitmapHeight);
-                break;
-            case DECODE_METHOD_STRIP:
-                raster = getSampledRasterFromStripWithBounds(inSampleSize,  &newBitmapWidth, &newBitmapHeight);
-                break;
-        }
-
+        raster = getSampledRasterFromImage(inSampleSize, &newBitmapWidth, &newBitmapHeight);
     }
 
     if (raster == NULL) {
@@ -972,6 +959,15 @@ jint *NativeDecoder::readRegion(int sample, int *width, int *height) {
     std::unique_ptr<jint, decltype(&free)> result(static_cast<jint *>(malloc(count * 4)), free);
     if (!result) return nullptr;
 
+    const int orientation = useOrientationTag ? origorientation : ORIENTATION_TOPLEFT;
+    const bool flipX = orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8;
+    const bool flipY = orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7;
+    auto put = [&](int x, int y, uint32_t pixel) {
+        if (flipX) x = *width - 1 - x;
+        if (flipY) y = *height - 1 - y;
+        result.get()[orientation > 4 ? x * *height + y : y * *width + x] = pixel;
+    };
+
     // A single strip can cover the entire page. Decode compressed rows in order,
     // converting only the requested columns of the sampled rows to RGBA.
     if (!tiled && rows == origheight) {
@@ -993,8 +989,8 @@ jint *NativeDecoder::readRegion(int sample, int *width, int *height) {
                 if (y < boundY || (y - boundY) % sample) continue;
                 rgba.put.contig(&rgba, row.get(), 0, 0, boundWidth, 1, 0, 0,
                                 input.get() + boundX * rgba.samplesperpixel);
-                auto *dst = result.get() + (y - boundY) / sample * *width;
-                for (int x = 0; x < *width; ++x) dst[x] = row[x * sample];
+                const int dstY = (y - boundY) / sample;
+                for (int x = 0; x < *width; ++x) put(x, dstY, row[x * sample]);
             }
             return result.release();
         }
@@ -1018,9 +1014,8 @@ jint *NativeDecoder::readRegion(int sample, int *width, int *height) {
             const uint32_t firstX = x <= boundX ? 0 : (x - boundX + sample - 1) / sample;
             for (uint32_t j = firstY; j < *height && boundY + j * sample < y + lines; ++j) {
                 const auto *row = buffer.get() + (y + lines - 1 - (boundY + j * sample)) * cols;
-                auto *dst = result.get() + j * *width;
                 for (uint32_t i = firstX; i < *width && boundX + i * sample < x + cols; ++i) {
-                    dst[i] = row[boundX + i * sample - x];
+                    put(i, j, row[boundX + i * sample - x]);
                 }
             }
         }
