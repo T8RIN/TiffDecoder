@@ -104,6 +104,7 @@ class NativeDecoder
         void flipPixelsHorizontal(uint32, uint32, jint *);
         jint *getSampledRasterFromTile(int, int *, int *);
         jint *getSampledRasterFromTileWithBounds(int, int *, int *);
+        jint *readRegion(int, int *, int *);
         int getDecodeMethod();
         void fixOrientation(jint *, uint32, int, int);
         void rotateRaster(jint *, int, int *, int *);

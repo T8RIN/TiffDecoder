@@ -4,6 +4,8 @@
 
 #include "NativeDecoder.h"
 #include <string>
+#include <algorithm>
+#include <memory>
 
 jmp_buf NativeDecoder::tile_buf;
 jmp_buf NativeDecoder::strip_buf;
@@ -241,7 +243,7 @@ jobject NativeDecoder::getBitmap()
             boundY = env->GetIntField(decodeArea, yFieldID);
             boundWidth = env->GetIntField(decodeArea, widthFieldID);
             boundHeight = env->GetIntField(decodeArea, heightFieldID);
-            if (boundX >= origwidth-1) {
+            if (boundX >= origwidth) {
                 const char *message = "X of left top corner of decode area should be less than image width";
                 LOGE(*message);
                 if (throwException) {
@@ -250,7 +252,7 @@ jobject NativeDecoder::getBitmap()
                 env->DeleteLocalRef(decodeAreaClass);
                 return NULL;
             }
-            if (boundY >= origheight-1) {
+            if (boundY >= origheight) {
                 const char *message = "Y of left top corner of decode area should be less than image height";
                 LOGE(*message);
                 if (throwException) {
@@ -262,8 +264,8 @@ jobject NativeDecoder::getBitmap()
 
             if (boundX < 0) boundX = 0;
             if (boundY < 0) boundY = 0;
-            if (boundX + boundWidth >= origwidth) boundWidth = origwidth - boundX -1;
-            if (boundY + boundHeight >= origheight) boundHeight = origheight - boundY -1;
+            boundWidth = std::min(boundWidth, origwidth - boundX);
+            boundHeight = std::min(boundHeight, origheight - boundY);
 
             if (boundWidth < 1) {
                 const char *message = "Width of decode area can\'t be less than 1";
@@ -347,6 +349,8 @@ jobject NativeDecoder::createBitmap(int inSampleSize, int directoryNumber)
                 raster = getSampledRasterFromStrip(inSampleSize,  &newBitmapWidth, &newBitmapHeight);
                 break;
         }
+    } else if (origorientation == ORIENTATION_TOPLEFT) {
+        raster = readRegion(inSampleSize, &newBitmapWidth, &newBitmapHeight);
     } else {
         switch(getDecodeMethod()) {
             case DECODE_METHOD_IMAGE:
@@ -945,6 +949,83 @@ jint * NativeDecoder::getSampledRasterFromStrip(int inSampleSize, int *bitmapwid
         }
 
         return pixels;
+}
+
+// Read one storage block at a time. libtiff returns RGBA rows bottom-up,
+// including padding on the last tile, but not on the last strip.
+jint *NativeDecoder::readRegion(int sample, int *width, int *height) {
+    if (sample <= 0) return nullptr;
+    *width = 1 + (boundWidth - 1) / sample;
+    *height = 1 + (boundHeight - 1) / sample;
+
+    const bool tiled = TIFFIsTiled(image);
+    uint32_t cols = origwidth, rows;
+    if (tiled) {
+        if (!TIFFGetField(image, TIFFTAG_TILEWIDTH, &cols) ||
+            !TIFFGetField(image, TIFFTAG_TILELENGTH, &rows)) return nullptr;
+    } else {
+        if (!TIFFGetFieldDefaulted(image, TIFFTAG_ROWSPERSTRIP, &rows)) return nullptr;
+        rows = std::min(rows, uint32_t(origheight));
+    }
+    const uint64_t count = uint64_t(*width) * *height;
+    if (count > availableMemory / 4) return nullptr;
+    std::unique_ptr<jint, decltype(&free)> result(static_cast<jint *>(malloc(count * 4)), free);
+    if (!result) return nullptr;
+
+    // A single strip can cover the entire page. Decode compressed rows in order,
+    // converting only the requested columns of the sampled rows to RGBA.
+    if (!tiled && rows == origheight) {
+        TIFFRGBAImage rgba;
+        char error[1024];
+        if (!TIFFRGBAImageOK(image, error) || !TIFFRGBAImageBegin(&rgba, image, 1, error)) return nullptr;
+        std::unique_ptr<TIFFRGBAImage, decltype(&TIFFRGBAImageEnd)> cleanup(&rgba, TIFFRGBAImageEnd);
+        if (rgba.isContig && rgba.bitspersample == 8 &&
+            (rgba.photometric == PHOTOMETRIC_RGB || rgba.photometric == PHOTOMETRIC_MINISBLACK ||
+             rgba.photometric == PHOTOMETRIC_MINISWHITE)) {
+            const auto bytes = TIFFScanlineSize(image);
+            if (bytes <= 0 || uint64_t(bytes) < uint64_t(cols) * rgba.samplesperpixel ||
+                uint64_t(bytes) + (count + boundWidth) * 4 > availableMemory) return nullptr;
+            std::unique_ptr<uint8_t[]> input(new(std::nothrow) uint8_t[bytes]);
+            std::unique_ptr<uint32_t[]> row(new(std::nothrow) uint32_t[boundWidth]);
+            if (!input || !row) return nullptr;
+            for (int y = 0; y < boundY + boundHeight; ++y) {
+                if (checkStop() || TIFFReadScanline(image, input.get(), y, 0) < 0) return nullptr;
+                if (y < boundY || (y - boundY) % sample) continue;
+                rgba.put.contig(&rgba, row.get(), 0, 0, boundWidth, 1, 0, 0,
+                                input.get() + boundX * rgba.samplesperpixel);
+                auto *dst = result.get() + (y - boundY) / sample * *width;
+                for (int x = 0; x < *width; ++x) dst[x] = row[x * sample];
+            }
+            return result.release();
+        }
+    }
+
+    const uint64_t block = uint64_t(cols) * rows;
+    if (!block || block > availableMemory / 4 - count) return nullptr;
+    std::unique_ptr<uint32_t[]> buffer(new(std::nothrow) uint32_t[block]);
+    if (!buffer) return nullptr;
+
+    const uint32_t right = boundX + boundWidth, bottom = boundY + boundHeight;
+    for (uint32_t y = boundY / rows * rows; y < bottom; y += rows) {
+        const uint32_t lines = tiled ? rows : std::min(rows, origheight - y);
+        const uint32_t firstY = y <= boundY ? 0 : (y - boundY + sample - 1) / sample;
+        for (uint32_t x = boundX / cols * cols; x < right; x += cols) {
+            if (checkStop()) return nullptr;
+            const int ok = tiled ? TIFFReadRGBATile(image, x, y, buffer.get())
+                                 : TIFFReadRGBAStrip(image, y, buffer.get());
+            if (!ok) return nullptr;
+
+            const uint32_t firstX = x <= boundX ? 0 : (x - boundX + sample - 1) / sample;
+            for (uint32_t j = firstY; j < *height && boundY + j * sample < y + lines; ++j) {
+                const auto *row = buffer.get() + (y + lines - 1 - (boundY + j * sample)) * cols;
+                auto *dst = result.get() + j * *width;
+                for (uint32_t i = firstX; i < *width && boundX + i * sample < x + cols; ++i) {
+                    dst[i] = row[boundX + i * sample - x];
+                }
+            }
+        }
+    }
+    return result.release();
 }
 
 jint * NativeDecoder::getSampledRasterFromStripWithBounds(int inSampleSize, int *bitmapwidth, int *bitmapheight) {
